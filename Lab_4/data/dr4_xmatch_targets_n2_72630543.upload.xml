@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Produced with astropy.io.votable version 8.0.3
+     http://www.astropy.org/ -->
+<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://www.ivoa.net/xml/VOTable/v1.3 http://www.ivoa.net/xml/VOTable/VOTable-1.4.xsd">
+ <RESOURCE type="results">
+  <TABLE>
+   <FIELD ID="dr3_source_id" datatype="long" name="dr3_source_id"/>
+   <FIELD ID="ra_dr4" datatype="double" name="ra_dr4"/>
+   <FIELD ID="dec_dr4" datatype="double" name="dec_dr4"/>
+   <DATA>
+    <TABLEDATA>
+     <TR>
+      <TD>4318465066420528000</TD>
+      <TD>294.827852920011</TD>
+      <TD>14.930914910082553</TD>
+     </TR>
+     <TR>
+      <TD>5870569352746779008</TD>
+      <TD>207.56970862373961</TD>
+      <TD>-59.23900753420417</TD>
+     </TR>
+    </TABLEDATA>
+   </DATA>
+  </TABLE>
+ </RESOURCE>
+</VOTABLE>

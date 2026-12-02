@@ -414,7 +414,11 @@ def dr4_tables(keyword="", schema=DR4_SCHEMA):
     e.g. the performance-verification black-hole table)."""
     from astroquery.gaia import Gaia
     names = [t.get_qualified_name() for t in Gaia.load_tables(only_names=True)]
-    return sorted(n for n in names if schema in n.lower() and keyword.lower() in n.lower())
+    out = sorted(n for n in names if schema in n.lower() and keyword.lower() in n.lower())
+    if not out and not any(schema in n.lower() for n in names):
+        print(f"no '{schema}' schema found; schemas with 'dr4' in the name:",
+              sorted({n.split('.')[0] for n in names if 'dr4' in n.lower()}))
+    return out
 
 
 def dr4_columns(table):
@@ -445,11 +449,47 @@ def build_xmatch_query(upload_name="cands", radius_arcsec=1.0, table=f"{DR4_SCHE
             f"  ON 1 = CONTAINS(POINT('ICRS', g.ra, g.dec), CIRCLE('ICRS', u.ra_dr4, u.dec_dr4, {r:.8f}))")
 
 
+BUSY_WAITS_S = (20, 40, 80, 160, 300)       # back-off when the archive answers 429 / 503 (busy)
+
+
+def _busy_retry(fn, what="archive call"):
+    """Call fn(); if the archive says it is overloaded (HTTP 429 Too Many Requests, 502/503/504),
+    wait and try again with growing pauses (about 10 minutes in all), then give up."""
+    import time
+    for k, wait in enumerate((0,) + tuple(BUSY_WAITS_S)):
+        if wait:
+            print(f"  archive busy -> waiting {wait} s before retry {k}/{len(BUSY_WAITS_S)} ({what})")
+            time.sleep(wait)
+        try:
+            return fn()
+        except Exception as err:
+            msg = f"{type(err).__name__}: {err}"
+            if not any(code in msg for code in ("429", "502", "503", "504", "Too Many")) or k == len(BUSY_WAITS_S):
+                raise
+    return None
+
+
+def gaia_login(credentials_file="~/gaia_credentials.txt"):
+    """Log in to the Gaia archive as a registered user (higher limits, and ESA asks for it on busy days).
+    The file holds two lines: username, then password. Keep it outside the project folder."""
+    from astroquery.gaia import Gaia
+    Gaia.login(credentials_file=str(Path(credentials_file).expanduser()))
+
+
+def _keyed(cache_path, ids):
+    """Cache file name tied to the exact source list, so changing MAX_PRIORITY never reads a stale file."""
+    import hashlib
+    ids = np.sort(np.asarray(ids, dtype=np.int64))
+    h = hashlib.md5(ids.tobytes()).hexdigest()[:8]
+    cache_path = Path(cache_path)
+    return cache_path.with_name(f"{cache_path.stem}_n{len(ids)}_{h}{cache_path.suffix}")
+
+
 def xmatch_to_dr4(cat, cache_path, radius_arcsec=1.0, overwrite=False):
     """Cross-match a DR3 catalogue (source_id, ra, dec, pmra, pmdec) to DR4 gaia_source, cached.
     Keeps the nearest DR4 source per DR3 source."""
     from astropy.table import Table
-    cache_path = Path(cache_path)
+    cache_path = _keyed(cache_path, cat["source_id"])
     if cache_path.exists() and not overwrite:
         return Table.read(cache_path)
     from astroquery.gaia import Gaia
@@ -460,8 +500,9 @@ def xmatch_to_dr4(cat, cache_path, radius_arcsec=1.0, overwrite=False):
     up = Table(dict(dr3_source_id=np.asarray(cat["source_id"], dtype=np.int64), ra_dr4=ra2, dec_dr4=dec2))
     up_path = cache_path.with_suffix(".upload.xml")
     up.write(up_path, format="votable", overwrite=True)
-    job = Gaia.launch_job_async(build_xmatch_query(radius_arcsec=radius_arcsec),
-                                upload_resource=str(up_path), upload_table_name="cands")
+    job = _busy_retry(lambda: Gaia.launch_job_async(build_xmatch_query(radius_arcsec=radius_arcsec),
+                                                    upload_resource=str(up_path), upload_table_name="cands"),
+                      "cross-match upload")
     res = job.get_results()
     res.sort(["dr3_source_id", "sep_arcsec"])
     keep = np.r_[True, res["dr3_source_id"][1:] != res["dr3_source_id"][:-1]] if len(res) else []
@@ -483,7 +524,7 @@ def lookup_dr4(table, source_ids, cache_path, overwrite=False, columns="*"):
     """SELECT columns FROM table WHERE source_id IN (...), chunked and cached. Use for
     nss_two_body_orbit, nss_masses, nss_acceleration_astro and the black-hole table."""
     from astropy.table import Table, vstack
-    cache_path = Path(cache_path)
+    cache_path = _keyed(cache_path, source_ids)
     if cache_path.exists() and not overwrite:
         return Table.read(cache_path)
     from astroquery.gaia import Gaia
@@ -492,7 +533,7 @@ def lookup_dr4(table, source_ids, cache_path, overwrite=False, columns="*"):
     parts = []
     for i in range(0, len(ids), 2000):
         q = f"SELECT {columns} FROM {table} WHERE source_id IN ({', '.join(map(str, ids[i:i + 2000]))})"
-        parts.append(Gaia.launch_job_async(q).get_results())
+        parts.append(_busy_retry(lambda: Gaia.launch_job_async(q).get_results(), table))
     res = vstack(parts) if parts else Table()
     if "source_id" not in res.colnames:            # empty result: keep a source_id column for later cells
         res = Table(dict(source_id=np.array([], dtype=np.int64)))
@@ -515,7 +556,7 @@ def load_epoch(path):
 
 
 def fetch_epoch_astrometry(source_ids, out_dir, retrieval_type="EPOCH_ASTROMETRY",
-                           data_release="Gaia DR4", chunk=5000):
+                           data_release="Gaia DR4", chunk=250):
     """Download DR4 epoch data via DataLink (at most 5000 sources per call), skipping sources already
     on disk. EPOCH_ASTROMETRY is unpacked straight away and saved per source as .npz (per-CCD arrays);
     other retrieval types (e.g. EPOCH_PARAMETERS_RVS_SINGLE for per-transit RVs) are saved as VOTables. Returns {source_id: path}.
@@ -532,8 +573,15 @@ def fetch_epoch_astrometry(source_ids, out_dir, retrieval_type="EPOCH_ASTROMETRY
     failed = []
     for i in range(0, len(todo), chunk):
         ids = todo[i:i + chunk]
-        res = Gaia.load_data(ids=ids, data_release=data_release, retrieval_type=retrieval_type,
-                             data_structure="INDIVIDUAL", format="votable")
+        try:
+            res = _busy_retry(lambda: Gaia.load_data(ids=ids, data_release=data_release,
+                                                     retrieval_type=retrieval_type,
+                                                     data_structure="INDIVIDUAL", format="votable"), "DataLink")
+        except Exception as err:
+            print(f"DataLink call failed after {len(paths)} sources on disk: {repr(err)[:200]}\n"
+                  "Re-run the cell to resume (finished sources are skipped). If it says the release or "
+                  "retrieval type is invalid: pip install -U astroquery, then restart the kernel.")
+            break
         for key, tables in res.items():
             for t in tables:
                 t = t.to_table() if hasattr(t, "to_table") else t
