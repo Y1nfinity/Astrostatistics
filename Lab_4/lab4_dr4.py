@@ -388,11 +388,11 @@ def summarize_epoch(chain, n_burn):
 
 
 def fit_epoch_star(ep, mstar, rng=None, n_steps=3000, use_colour=False, rv=None, P_grid=None, mcmc=True,
-                   n_starts=4):
+                   n_starts=4, add_excess_noise=False):
     """Whole DR4 fit for one star: setup -> periodogram -> multi-start MCMC -> summary dict.
     use_colour=False matches ESA's BH3 notebook (5 linear parameters)."""
     rng = rng if rng is not None else np.random.default_rng(int(ep["source_id"]) % (2**32))
-    su = make_epoch_setup(ep, use_colour=use_colour)
+    su = make_epoch_setup(ep, use_colour=use_colour, add_excess_noise=add_excess_noise)
     pg = epoch_periodogram(su, P_grid=P_grid)
     star = dict(source_id=ep["source_id"], mstar=mstar, _epoch=su, _rv=rv, parallax=pg["parallax"])
     starts = periodogram_starts(su, pg, mstar, n_starts=n_starts)
@@ -409,6 +409,42 @@ def fit_epoch_star(ep, mstar, rng=None, n_steps=3000, use_colour=False, rv=None,
 
 
 # =============================================================== 5. DR4 archive helpers
+def fetch_dr4_bh_table(cache_path, table=None, overwrite=False):
+    """Gaia DR4's own dormant-black-hole table (a few dozen rows) joined to gaia_source for positions.
+    One small synchronous query, no upload: the cheapest DR4 request there is. Cached to cache_path."""
+    from astropy.table import Table
+    cache_path = Path(cache_path)
+    if cache_path.exists() and not overwrite:
+        return Table.read(cache_path)
+    from astroquery.gaia import Gaia
+    Gaia.ROW_LIMIT = -1
+    table = table or f"{DR4_SCHEMA}.bh_two_body_orbit"
+    q = (f"SELECT b.*, g.ra AS ra_dr4, g.dec AS dec_dr4, g.phot_g_mean_mag AS g_dr4 "
+         f"FROM {table} AS b JOIN {DR4_SCHEMA}.gaia_source AS g ON g.source_id = b.source_id")
+    res = _busy_retry(lambda: Gaia.launch_job(q).get_results(), "black-hole table")
+    for c in res.colnames:                     # astropy can't write some masked object columns
+        if res[c].dtype == object:
+            res[c] = [str(v) for v in res[c]]
+    res.write(cache_path, overwrite=True)
+    return res
+
+
+def match_to_catalogue(bh, cat, radius_arcsec=1.0):
+    """Match DR4 positions (epoch J2017.5) to the paper's DR3 catalogue (J2016.0, moved forward 1.5 yr
+    with its proper motions). Returns indices (i_bh, i_cat) and separations [arcsec]."""
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+    dt = 1.5
+    cosd = np.cos(np.radians(np.asarray(cat["dec"], float)))
+    ra = np.asarray(cat["ra"], float) + np.nan_to_num(np.asarray(cat["pmra"], float)) * dt / 3.6e6 / cosd
+    dec = np.asarray(cat["dec"], float) + np.nan_to_num(np.asarray(cat["pmdec"], float)) * dt / 3.6e6
+    c_cat = SkyCoord(ra * u.deg, dec * u.deg)
+    c_bh = SkyCoord(np.asarray(bh["ra_dr4"], float) * u.deg, np.asarray(bh["dec_dr4"], float) * u.deg)
+    idx, sep, _ = c_bh.match_to_catalog_sky(c_cat)
+    ok = sep.arcsec < radius_arcsec
+    return np.where(ok)[0], idx[ok], sep.arcsec[ok]
+
+
 def dr4_tables(keyword="", schema=DR4_SCHEMA):
     """Names of archive tables in the DR4 schema(s) containing keyword (run on release day to find
     e.g. the performance-verification black-hole table)."""

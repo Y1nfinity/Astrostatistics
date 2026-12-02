@@ -654,7 +654,9 @@ def _col(tbl, name):
     if name not in tbl.colnames:
         return np.full(len(tbl), np.nan)
     c = tbl[name]
-    return np.asarray(c.filled(np.nan) if hasattr(c, "filled") else c, dtype=float)
+    if hasattr(c, "filled"):          # masked column: cast to float FIRST (an int column can't hold NaN)
+        return np.ma.asarray(c, dtype=float).filled(np.nan)
+    return np.asarray(c, dtype=float)
 
 
 def _val(x, default=np.nan):
