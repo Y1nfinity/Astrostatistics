@@ -5,3 +5,14 @@ __pycache__/
 .ipynb_checkpoints/
 Lab_3/LEC7.pdf
 Lab_3/LEC8.pdf
+
+# Office lock files
+~$*
+
+# Lab 4: downloaded inputs, archive caches and drafts stay local
+Lab_4/_archive/
+Lab_4/data/*
+!Lab_4/data/.gitkeep
+!Lab_4/data/dr4_targets.csv
+!Lab_4/data/paper_subset_posteriors.csv
+!Lab_4/data/injection_results.npy

@@ -12,8 +12,8 @@ Pieces
     3. epoch_periodogram       : grid over (P, e, phase), Thiele-Innes constants solved linearly at each
                                  grid point -> best orbit, parallax and a starting point for the MCMC
     4. log_posterior_epoch / run_emcee_epoch : full orbit likelihood on the epoch data (+ optional RVs)
-    5. DR4 archive helpers     : table discovery, positional cross-match of the paper's DR3 candidates,
-                                 NSS / mass / black-hole table lookups, DataLink epoch downloads
+    5. DR4 archive helpers     : positional cross-match of the paper's DR3 candidates and
+                                 DataLink epoch downloads, with retries when the archive is busy
 
 Conventions follow gaiamock and ESA's gaiasupdate:
     time   = years from the DR4 reference epoch J2017.5 (TCB), from obs_time_tcb [ns since 2010.0 TCB]
@@ -40,8 +40,6 @@ BH3_LIT = dict(name="Gaia BH3", source_id=4318465066420528000, mstar=0.76, paral
 
 
 # =============================================================== 1. reading epoch astrometry
-_PER_CCD = ["centroid_pos_al", "centroid_pos_error_al", "scan_pos_angle", "colour_factor_al",
-            "obs_time_tcb", "used_by_agis_al", "ipd_error_al"]
 
 
 def _as_array(v):
@@ -160,11 +158,6 @@ def make_epoch_setup(ep, use_colour=True, add_excess_noise=False, only_used=True
                 y=y, y_r=y - A @ beta, beta_5p=dict(zip(names, beta)), lin_names=names,
                 plx_f=ep["plx_f"][m], A_np=A_np, Pmat_np=Pmat_np, y_r_np=y - A_np @ (Pmat_np @ y),
                 chi2_5p=float(np.sum(w * (y - A @ beta) ** 2)), n_transits=len(np.unique(ep["transit"][m])))
-
-
-def _resid_op(su, S):
-    """Apply the residual maker to signals S (k, n) without forming the n x n matrix."""
-    return S - (S @ su["Pmat"].T) @ su["A"].T
 
 
 def uwe(su):
@@ -409,58 +402,6 @@ def fit_epoch_star(ep, mstar, rng=None, n_steps=3000, use_colour=False, rv=None,
 
 
 # =============================================================== 5. DR4 archive helpers
-def fetch_dr4_bh_table(cache_path, table=None, overwrite=False):
-    """Gaia DR4's own dormant-black-hole table (a few dozen rows) joined to gaia_source for positions.
-    One small synchronous query, no upload: the cheapest DR4 request there is. Cached to cache_path."""
-    from astropy.table import Table
-    cache_path = Path(cache_path)
-    if cache_path.exists() and not overwrite:
-        return Table.read(cache_path)
-    from astroquery.gaia import Gaia
-    Gaia.ROW_LIMIT = -1
-    table = table or f"{DR4_SCHEMA}.bh_two_body_orbit"
-    q = (f"SELECT b.*, g.ra AS ra_dr4, g.dec AS dec_dr4, g.phot_g_mean_mag AS g_dr4 "
-         f"FROM {table} AS b JOIN {DR4_SCHEMA}.gaia_source AS g ON g.source_id = b.source_id")
-    res = _busy_retry(lambda: Gaia.launch_job(q).get_results(), "black-hole table")
-    for c in res.colnames:                     # astropy can't write some masked object columns
-        if res[c].dtype == object:
-            res[c] = [str(v) for v in res[c]]
-    res.write(cache_path, overwrite=True)
-    return res
-
-
-def match_to_catalogue(bh, cat, radius_arcsec=1.0):
-    """Match DR4 positions (epoch J2017.5) to the paper's DR3 catalogue (J2016.0, moved forward 1.5 yr
-    with its proper motions). Returns indices (i_bh, i_cat) and separations [arcsec]."""
-    from astropy.coordinates import SkyCoord
-    import astropy.units as u
-    dt = 1.5
-    cosd = np.cos(np.radians(np.asarray(cat["dec"], float)))
-    ra = np.asarray(cat["ra"], float) + np.nan_to_num(np.asarray(cat["pmra"], float)) * dt / 3.6e6 / cosd
-    dec = np.asarray(cat["dec"], float) + np.nan_to_num(np.asarray(cat["pmdec"], float)) * dt / 3.6e6
-    c_cat = SkyCoord(ra * u.deg, dec * u.deg)
-    c_bh = SkyCoord(np.asarray(bh["ra_dr4"], float) * u.deg, np.asarray(bh["dec_dr4"], float) * u.deg)
-    idx, sep, _ = c_bh.match_to_catalog_sky(c_cat)
-    ok = sep.arcsec < radius_arcsec
-    return np.where(ok)[0], idx[ok], sep.arcsec[ok]
-
-
-def dr4_tables(keyword="", schema=DR4_SCHEMA):
-    """Names of archive tables in the DR4 schema(s) containing keyword (run on release day to find
-    e.g. the performance-verification black-hole table)."""
-    from astroquery.gaia import Gaia
-    names = [t.get_qualified_name() for t in Gaia.load_tables(only_names=True)]
-    out = sorted(n for n in names if schema in n.lower() and keyword.lower() in n.lower())
-    if not out and not any(schema in n.lower() for n in names):
-        print(f"no '{schema}' schema found; schemas with 'dr4' in the name:",
-              sorted({n.split('.')[0] for n in names if 'dr4' in n.lower()}))
-    return out
-
-
-def dr4_columns(table):
-    """Column names of a DR4 table, e.g. dr4_columns('gaiadr4.nss_masses')."""
-    from astroquery.gaia import Gaia
-    return [c.name for c in Gaia.load_table(table).columns]
 
 
 def propagate_to_dr4_epoch(ra, dec, pmra, pmdec, dt_yr=DR4_REF_JYEAR - DR3_REF_JYEAR):
@@ -505,13 +446,6 @@ def _busy_retry(fn, what="archive call"):
     return None
 
 
-def gaia_login(credentials_file="~/gaia_credentials.txt"):
-    """Log in to the Gaia archive as a registered user (higher limits, and ESA asks for it on busy days).
-    The file holds two lines: username, then password. Keep it outside the project folder."""
-    from astroquery.gaia import Gaia
-    Gaia.login(credentials_file=str(Path(credentials_file).expanduser()))
-
-
 def _keyed(cache_path, ids):
     """Cache file name tied to the exact source list, so changing MAX_PRIORITY never reads a stale file."""
     import hashlib
@@ -554,28 +488,6 @@ def as_bool(col):
     if a.dtype == bool:
         return a
     return np.isin(np.char.lower(a.astype(str)), ["true", "t", "1", "yes", "1.0"])
-
-
-def lookup_dr4(table, source_ids, cache_path, overwrite=False, columns="*"):
-    """SELECT columns FROM table WHERE source_id IN (...), chunked and cached. Use for
-    nss_two_body_orbit, nss_masses, nss_acceleration_astro and the black-hole table."""
-    from astropy.table import Table, vstack
-    cache_path = _keyed(cache_path, source_ids)
-    if cache_path.exists() and not overwrite:
-        return Table.read(cache_path)
-    from astroquery.gaia import Gaia
-    Gaia.ROW_LIMIT = -1
-    ids = [int(s) for s in source_ids]
-    parts = []
-    for i in range(0, len(ids), 2000):
-        q = f"SELECT {columns} FROM {table} WHERE source_id IN ({', '.join(map(str, ids[i:i + 2000]))})"
-        parts.append(_busy_retry(lambda: Gaia.launch_job_async(q).get_results(), table))
-    res = vstack(parts) if parts else Table()
-    if "source_id" not in res.colnames:            # empty result: keep a source_id column for later cells
-        res = Table(dict(source_id=np.array([], dtype=np.int64)))
-    res.write(cache_path, overwrite=True)
-    print(f"{table}: {len(res)} rows for {len(ids)} sources")
-    return res
 
 
 def save_epoch(ep, path):
